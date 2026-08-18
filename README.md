@@ -1,0 +1,1 @@
+# -ACU-EDU-grist-attendance-widget
