@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Attendance Generator</title>
+<script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
+<style>
+  body { font-family: -apple-system, Segoe UI, Roboto, sans-serif; margin: 12px; font-size: 13px; color: #1a1a1a; }
+  h3 { margin: 0 0 8px 0; font-size: 14px; }
+  .row { margin-bottom: 10px; }
+  button {
+    display: block; width: 100%; padding: 8px 10px; margin-bottom: 6px;
+    border: 1px solid #d0d0d0; border-radius: 4px; background: #fff; cursor: pointer; font-size: 13px;
+  }
+  button:hover:not(:disabled) { background: #f3f6ff; border-color: #16a; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  #status { margin-top: 10px; font-size: 12px; color: #444; white-space: pre-wrap; max-height: 220px; overflow-y: auto; border-top: 1px solid #eee; padding-top: 6px; }
+  .count { font-size: 11px; color: #777; margin-bottom: 8px; }
+  .err { color: #c0392b; }
+  .ok { color: #1a7a1a; }
+</style>
+</head>
+<body>
+
+<h3>Attendance Generator</h3>
+<div class="count" id="context">Waiting for Grist…</div>
+
+<div class="row">
+  <button id="btnSingle">1. Generate for selected row</button>
+  <button id="btnClass">2. Generate for this filtered set (Batch)</button>
+  <button id="btnMonth">3. Generate for whole month (all rows)</button>
+</div>
+
+<div id="status"></div>
+
+<script>
+/* ============================================================
+   CONFIGURATION — adjust these to match your real column ids.
+   Grist auto-generates column ids from labels (spaces -> "_").
+   Check the actual id in the column's "Column Options" panel.
+   ============================================================ */
+const TRANSACTION_TABLE = 'Transaction';
+const ATTENDANCE_TABLE  = 'Attendance';
+
+// Columns copied straight across from Transaction -> Attendance
+const COPY_COLUMNS = ['Year', 'Month', 'Subject', 'Brand', 'Tutor', 'Class', 'Student_identifier'];
+
+const DAY_TO_DOW = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+
+let currentRecord = null;   // cursor row (Single Row mode)
+let currentRecords = [];    // all rows currently visible in the linked/filtered view (Batch modes)
+
+grist.ready({ requiredAccess: 'full' }); // full access needed to write into a *different* table (Attendance)
+
+grist.onRecord((rec) => { currentRecord = rec; });
+grist.onRecords((recs) => {
+  currentRecords = recs;
+  document.getElementById('context').textContent =
+    `${recs.length} transaction row(s) currently visible in this view`;
+});
+
+function log(msg, cls) {
+  const el = document.getElementById('status');
+  const line = document.createElement('div');
+  if (cls) line.className = cls;
+  line.textContent = msg;
+  el.appendChild(line);
+  el.scrollTop = el.scrollHeight;
+}
+function clearLog() { document.getElementById('status').innerHTML = ''; }
+
+/* ---------- date math ---------- */
+// Returns an array of Grist Date values (UTC midnight, seconds since epoch)
+// for every occurrence of `dayAbbr` in the given 1-based `month`/`year`.
+function occurrenceEpochs(year, month, dayAbbr) {
+  const targetDow = DAY_TO_DOW[dayAbbr];
+  if (targetDow === undefined) {
+    throw new Error(`Unrecognized weekday code "${dayAbbr}"`);
+  }
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const out = [];
+  for (let day = 1; day <= daysInMonth; day++) {
+    const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+    if (dow === targetDow) {
+      out.push(Date.UTC(year, month - 1, day) / 1000); // Grist Date = seconds
+    }
+  }
+  return out;
+}
+
+/* ---------- duplicate key ---------- */
+function keyOf(fields) {
+  return [fields.Year, fields.Month, fields.Class, fields.Student_identifier, fields.Date].join('|');
+}
+
+/* ---------- core generation logic ---------- */
+async function generateFor(transactionRows) {
+  clearLog();
+  if (!transactionRows.length) { log('Nothing to generate — no rows in scope.', 'err'); return; }
+
+  // 1. Pull existing Attendance rows once, build a set of existing keys.
+  const existing = await grist.docApi.fetchTable(ATTENDANCE_TABLE);
+  const existingKeys = new Set();
+  const n = existing.id.length;
+  for (let i = 0; i < n; i++) {
+    existingKeys.add([
+      existing.Year[i], existing.Month[i], existing.Class[i],
+      existing.Student_identifier[i], existing.Date[i]
+    ].join('|'));
+  }
+
+  // 2. Build the new rows, skipping anything that already exists
+  //    (both in Attendance already, and duplicates within this same run).
+  const newRows = { Year: [], Month: [], Subject: [], Brand: [], Tutor: [], Class: [], Type: [], Student_identifier: [], Date: [] };
+  let created = 0, skippedDup = 0, skippedBadDay = 0;
+
+  for (const tx of transactionRows) {
+    let dates;
+    try {
+      dates = occurrenceEpochs(tx.Year, tx.Month, tx.Day);
+    } catch (e) {
+      skippedBadDay++;
+      log(`Skipped row ${tx.id}: ${e.message}`, 'err');
+      continue;
+    }
+    for (const dateEpoch of dates) {
+      const fields = {
+        Year: tx.Year, Month: tx.Month, Subject: tx.Subject, Brand: tx.Brand,
+        Tutor: tx.Tutor, Class: tx.Class, Student_identifier: tx.Student_identifier,
+        Date: dateEpoch
+      };
+      const key = keyOf(fields);
+      if (existingKeys.has(key)) { skippedDup++; continue; }
+      existingKeys.add(key); // prevent dup within this same batch too
+
+      newRows.Year.push(fields.Year);
+      newRows.Month.push(fields.Month);
+      newRows.Subject.push(fields.Subject);
+      newRows.Brand.push(fields.Brand);
+      newRows.Tutor.push(fields.Tutor);
+      newRows.Class.push(fields.Class);
+      newRows.Type.push('Normal');
+      newRows.Student_identifier.push(fields.Student_identifier);
+      newRows.Date.push(fields.Date);
+      created++;
+    }
+  }
+
+  // 3. Write in one bulk call
+  if (created > 0) {
+    await grist.docApi.applyUserActions([
+      ['BulkAddRecord', ATTENDANCE_TABLE, new Array(created).fill(null), newRows]
+    ]);
+  }
+
+  log(`Done. Created ${created} row(s). Skipped ${skippedDup} duplicate(s)` +
+      (skippedBadDay ? `, ${skippedBadDay} row(s) with an unrecognized Day code.` : '.'), 'ok');
+}
+
+/* ---------- button handlers ---------- */
+document.getElementById('btnSingle').onclick = async () => {
+  if (!currentRecord) { log('No row selected.', 'err'); return; }
+  setBusy(true);
+  try { await generateFor([currentRecord]); } catch (e) { log('Error: ' + e.message, 'err'); }
+  setBusy(false);
+};
+
+document.getElementById('btnClass').onclick = async () => {
+  // "Batch by Class": filter the Transaction page/view to one Class + Month first,
+  // then click this. It operates on whatever rows are currently visible (currentRecords).
+  setBusy(true);
+  try { await generateFor(currentRecords); } catch (e) { log('Error: ' + e.message, 'err'); }
+  setBusy(false);
+};
+
+document.getElementById('btnMonth').onclick = async () => {
+  // "Batch by Month": filter the Transaction page/view to the target Month only
+  // (across all classes), then click this.
+  setBusy(true);
+  try { await generateFor(currentRecords); } catch (e) { log('Error: ' + e.message, 'err'); }
+  setBusy(false);
+};
+
+function setBusy(b) {
+  document.querySelectorAll('button').forEach(btn => btn.disabled = b);
+}
+</script>
+</body>
+</html>
