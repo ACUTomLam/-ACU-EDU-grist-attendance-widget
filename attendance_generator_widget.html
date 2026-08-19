@@ -23,12 +23,12 @@
 <body>
 
 <h3>Attendance Generator</h3>
-<div class="count" id="context">Waiting for Grist…</div>
+<div class="count" id="context">Click a Transaction row to select it…</div>
 
 <div class="row">
   <button id="btnSingle">1. Generate for selected row</button>
-  <button id="btnClass">2. Generate for this filtered set (Batch)</button>
-  <button id="btnMonth">3. Generate for whole month (all rows)</button>
+  <button id="btnClass">2. Batch: same Year/Month/Subject/Brand/Tutor/Class</button>
+  <button id="btnMonth">3. Batch: whole Year/Month (all classes)</button>
 </div>
 
 <div id="status"></div>
@@ -42,21 +42,25 @@
 const TRANSACTION_TABLE = 'Transaction';
 const ATTENDANCE_TABLE  = 'Attendance';
 
-// Columns copied straight across from Transaction -> Attendance
-const COPY_COLUMNS = ['Year', 'Month', 'Subject', 'Brand', 'Tutor', 'Class', 'Student_identifier'];
+// Fields that make two Transaction rows "the same class instance"
+const CLASS_MATCH_FIELDS = ['Year', 'Month', 'Subject', 'Brand', 'Tutor', 'Class'];
+const MONTH_MATCH_FIELDS = ['Year', 'Month'];
 
 const DAY_TO_DOW = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
 
-let currentRecord = null;   // cursor row (Single Row mode)
-let currentRecords = [];    // all rows currently visible in the linked/filtered view (Batch modes)
+let currentRecordId = null; // just the row id of the cursor — values are always re-fetched raw
 
 grist.ready({ requiredAccess: 'full' }); // full access needed to write into a *different* table (Attendance)
 
-grist.onRecord((rec) => { currentRecord = rec; });
-grist.onRecords((recs) => {
-  currentRecords = recs;
-  document.getElementById('context').textContent =
-    `${recs.length} transaction row(s) currently visible in this view`;
+// IMPORTANT: onRecord is used ONLY to know which row id is selected.
+// We never read field values off this callback — see fetchTransactionRows() below,
+// which is the single source of truth for actual field values (raw storage format,
+// so Reference columns come back as plain row-id integers, not display text).
+grist.onRecord((rec) => {
+  currentRecordId = rec ? rec.id : null;
+  document.getElementById('context').textContent = currentRecordId
+    ? `Selected Transaction row #${currentRecordId}`
+    : 'Click a Transaction row to select it…';
 });
 
 function log(msg, cls) {
@@ -69,9 +73,23 @@ function log(msg, cls) {
 }
 function clearLog() { document.getElementById('status').innerHTML = ''; }
 
+/* ---------- raw table access (single source of truth) ---------- */
+async function fetchTransactionRows() {
+  const table = await grist.docApi.fetchTable(TRANSACTION_TABLE);
+  const rows = [];
+  const n = table.id.length;
+  for (let i = 0; i < n; i++) {
+    const row = { id: table.id[i] };
+    for (const col of Object.keys(table)) {
+      if (col === 'id') continue;
+      row[col] = table[col][i];
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
 /* ---------- date math ---------- */
-// Returns an array of Grist Date values (UTC midnight, seconds since epoch)
-// for every occurrence of `dayAbbr` in the given 1-based `month`/`year`.
 function occurrenceEpochs(year, month, dayAbbr) {
   const targetDow = DAY_TO_DOW[dayAbbr];
   if (targetDow === undefined) {
@@ -93,12 +111,16 @@ function keyOf(fields) {
   return [fields.Year, fields.Month, fields.Class, fields.Student_identifier, fields.Date].join('|');
 }
 
+/* ---------- matching for batch modes ---------- */
+function matches(row, template, fields) {
+  return fields.every((f) => row[f] === template[f]);
+}
+
 /* ---------- core generation logic ---------- */
 async function generateFor(transactionRows) {
   clearLog();
-  if (!transactionRows.length) { log('Nothing to generate — no rows in scope.', 'err'); return; }
+  if (!transactionRows.length) { log('Nothing to generate — no matching rows.', 'err'); return; }
 
-  // 1. Pull existing Attendance rows once, build a set of existing keys.
   const existing = await grist.docApi.fetchTable(ATTENDANCE_TABLE);
   const existingKeys = new Set();
   const n = existing.id.length;
@@ -109,8 +131,10 @@ async function generateFor(transactionRows) {
     ].join('|'));
   }
 
-  // 2. Build the new rows, skipping anything that already exists
-  //    (both in Attendance already, and duplicates within this same run).
+  // Reference columns MUST be plain integers (raw row ids), never strings —
+  // coerce defensively so a stray formatted value can't slip through as alt-text.
+  const asRef = (v) => (v === null || v === undefined || v === '' ? v : Number(v));
+
   const newRows = { Year: [], Month: [], Subject: [], Brand: [], Tutor: [], Class: [], Type: [], Student_identifier: [], Date: [] };
   let created = 0, skippedDup = 0, skippedBadDay = 0;
 
@@ -125,13 +149,14 @@ async function generateFor(transactionRows) {
     }
     for (const dateEpoch of dates) {
       const fields = {
-        Year: tx.Year, Month: tx.Month, Subject: tx.Subject, Brand: tx.Brand,
-        Tutor: tx.Tutor, Class: tx.Class, Student_identifier: tx.Student_identifier,
+        Year: tx.Year, Month: tx.Month,
+        Subject: asRef(tx.Subject), Brand: asRef(tx.Brand), Tutor: asRef(tx.Tutor),
+        Class: asRef(tx.Class), Student_identifier: asRef(tx.Student_identifier),
         Date: dateEpoch
       };
       const key = keyOf(fields);
       if (existingKeys.has(key)) { skippedDup++; continue; }
-      existingKeys.add(key); // prevent dup within this same batch too
+      existingKeys.add(key);
 
       newRows.Year.push(fields.Year);
       newRows.Month.push(fields.Month);
@@ -146,7 +171,6 @@ async function generateFor(transactionRows) {
     }
   }
 
-  // 3. Write in one bulk call
   if (created > 0) {
     await grist.docApi.applyUserActions([
       ['BulkAddRecord', ATTENDANCE_TABLE, new Array(created).fill(null), newRows]
@@ -157,33 +181,51 @@ async function generateFor(transactionRows) {
       (skippedBadDay ? `, ${skippedBadDay} row(s) with an unrecognized Day code.` : '.'), 'ok');
 }
 
+async function getTemplateRow(allRows) {
+  if (currentRecordId == null) throw new Error('No row selected — click a row in the Transaction table first.');
+  const row = allRows.find((r) => r.id === currentRecordId);
+  if (!row) throw new Error('Selected row not found (it may have been deleted or filtered out).');
+  return row;
+}
+
+function setBusy(b) {
+  document.querySelectorAll('button').forEach((btn) => (btn.disabled = b));
+}
+
 /* ---------- button handlers ---------- */
 document.getElementById('btnSingle').onclick = async () => {
-  if (!currentRecord) { log('No row selected.', 'err'); return; }
   setBusy(true);
-  try { await generateFor([currentRecord]); } catch (e) { log('Error: ' + e.message, 'err'); }
+  try {
+    const allRows = await fetchTransactionRows();
+    const template = await getTemplateRow(allRows);
+    await generateFor([template]);
+  } catch (e) { log('Error: ' + e.message, 'err'); }
   setBusy(false);
 };
 
 document.getElementById('btnClass').onclick = async () => {
-  // "Batch by Class": filter the Transaction page/view to one Class + Month first,
-  // then click this. It operates on whatever rows are currently visible (currentRecords).
   setBusy(true);
-  try { await generateFor(currentRecords); } catch (e) { log('Error: ' + e.message, 'err'); }
+  try {
+    const allRows = await fetchTransactionRows();
+    const template = await getTemplateRow(allRows);
+    const matched = allRows.filter((r) => matches(r, template, CLASS_MATCH_FIELDS));
+    log(`Matched ${matched.length} row(s) with the same Year/Month/Subject/Brand/Tutor/Class.`);
+    await generateFor(matched);
+  } catch (e) { log('Error: ' + e.message, 'err'); }
   setBusy(false);
 };
 
 document.getElementById('btnMonth').onclick = async () => {
-  // "Batch by Month": filter the Transaction page/view to the target Month only
-  // (across all classes), then click this.
   setBusy(true);
-  try { await generateFor(currentRecords); } catch (e) { log('Error: ' + e.message, 'err'); }
+  try {
+    const allRows = await fetchTransactionRows();
+    const template = await getTemplateRow(allRows);
+    const matched = allRows.filter((r) => matches(r, template, MONTH_MATCH_FIELDS));
+    log(`Matched ${matched.length} row(s) for ${template.Year}-${template.Month}.`);
+    await generateFor(matched);
+  } catch (e) { log('Error: ' + e.message, 'err'); }
   setBusy(false);
 };
-
-function setBusy(b) {
-  document.querySelectorAll('button').forEach(btn => btn.disabled = b);
-}
 </script>
 </body>
 </html>
