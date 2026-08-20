@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Input Student Data</title>
+<script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    margin: 0;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  #btn {
+    font-size: 15px;
+    font-weight: 600;
+    padding: 12px 16px;
+    border-radius: 8px;
+    border: none;
+    background: #2b6cff;
+    color: white;
+    cursor: pointer;
+  }
+  #btn:disabled {
+    background: #9db2d9;
+    cursor: not-allowed;
+  }
+  #status {
+    font-size: 13px;
+    line-height: 1.4;
+    color: #444;
+    white-space: pre-wrap;
+  }
+  #status.error { color: #c0392b; }
+  #status.ok { color: #1e8449; }
+  #preview {
+    font-size: 12px;
+    color: #777;
+    border-top: 1px solid #eee;
+    padding-top: 8px;
+  }
+</style>
+</head>
+<body>
+
+  <button id="btn" disabled>Input student data into database</button>
+  <div id="status">Waiting for a selected row…</div>
+  <div id="preview"></div>
+
+<script>
+/* ============================================================
+   CONFIG — edit this section to match your actual Grist doc.
+   ============================================================
+   Grist API calls use column IDs, not the labels you see in
+   the grid. To check the real colId for any column: open the
+   table, click the column header dropdown → "Column Options",
+   or open the "Raw Data" page (bottom-left of the doc) which
+   lists every column's ID next to its label.
+
+   Left side  = colId in the SOURCE ("...Apply") table
+   Right side = colId in the TARGET table (Student / Student_MGMT)
+   These are usually identical, but you can remap here if a
+   label/colId differs between tables.
+   ============================================================ */
+
+const TARGET_STUDENT_TABLE = 'Student';
+const TARGET_MGMT_TABLE    = 'Student_MGMT';
+
+// Column on the Apply table that flags whether this row has
+// already been pushed into the database. Must be a Boolean
+// (Toggle) column.
+const DATA_INPUT_COLID = 'Data_input';
+
+// Apply row colId -> Student table colId.
+// If a given Apply table doesn't have one of these columns
+// (e.g. some subjects lack "Language"), it is simply skipped —
+// nothing is written for that field, per your instructions.
+const STUDENT_FIELD_MAP = {
+  'English_Full_name':      'English_Full_name',
+  'Chinese_Full_name':      'Chinese_Full_name',
+  'Nickname':                'Nickname',
+  'DSE_Year':                'DSE_Year',
+  'Phone':                   'Phone',
+  'Other_Contact_Method':    'Other_Contact_Method',
+  'Language':                'Language',              // optional — skipped if absent on source
+  'Discount':                'Discount',
+  'Referee_Companion':       'Referee_Companion',      // "Referee / Companion"
+  'School':                  'School',
+  'How_know_us':             'How_know_us',
+};
+
+// Apply row colId -> Student_MGMT table colId.
+const MGMT_FIELD_MAP = {
+  'Subject':             'Subject',
+  'Brand':                'Brand',
+  'Tutor':                'Tutor',
+  'English_Full_name':    'English_Full_name',
+};
+
+/* ============================================================
+   Implementation — shouldn't need to change below this line.
+   ============================================================ */
+
+let currentRecord = null;
+let busy = false;
+
+const btn = document.getElementById('btn');
+const statusEl = document.getElementById('status');
+const previewEl = document.getElementById('preview');
+
+function setStatus(msg, kind) {
+  statusEl.textContent = msg;
+  statusEl.className = kind || '';
+}
+
+function refreshButtonState() {
+  btn.disabled = busy || !currentRecord;
+}
+
+function describeRecord(record) {
+  if (!record) return '';
+  const name = record['English_Full_name'] || record['Chinese_Full_name'] || '(no name)';
+  const already = record[DATA_INPUT_COLID] === true;
+  return `Selected: ${name}` + (already ? '  —  already marked as entered' : '');
+}
+
+// Request full document access since we read/write tables
+// (Student, Student_MGMT) other than the one this widget is
+// linked to.
+grist.ready({ requiredAccess: 'full' });
+
+grist.onRecord((record) => {
+  currentRecord = record || null;
+  previewEl.textContent = describeRecord(currentRecord);
+  if (!currentRecord) {
+    setStatus('Waiting for a selected row…');
+  } else if (currentRecord[DATA_INPUT_COLID] === true) {
+    setStatus('This row is already marked as entered.', 'ok');
+  } else {
+    setStatus('Ready.');
+  }
+  refreshButtonState();
+});
+
+btn.addEventListener('click', onButtonClick);
+
+async function onButtonClick() {
+  if (!currentRecord || busy) return;
+
+  // --- Step: duplicate / double-marking guard ---------------
+  if (currentRecord[DATA_INPUT_COLID] === true) {
+    alert('This application has already been entered into the database. Nothing was inserted.');
+    return;
+  }
+
+  busy = true;
+  refreshButtonState();
+  setStatus('Working…');
+
+  try {
+    // The table this widget lives in (whichever *_Apply table
+    // is currently on screen) — resolved dynamically, no
+    // hardcoded subject name, so the same widget file works
+    // for every current and future Apply table.
+    const sourceTable = grist.docApi.getTable();
+
+    // Build the Student record, skipping any mapped column the
+    // source table doesn't actually have.
+    const studentFields = {};
+    for (const [srcCol, dstCol] of Object.entries(STUDENT_FIELD_MAP)) {
+      if (Object.prototype.hasOwnProperty.call(currentRecord, srcCol)) {
+        studentFields[dstCol] = currentRecord[srcCol];
+      }
+    }
+
+    // Build the Student_MGMT record.
+    const mgmtFields = {};
+    for (const [srcCol, dstCol] of Object.entries(MGMT_FIELD_MAP)) {
+      if (Object.prototype.hasOwnProperty.call(currentRecord, srcCol)) {
+        mgmtFields[dstCol] = currentRecord[srcCol];
+      }
+    }
+
+    // Step 1 — create in Student
+    const studentTable = grist.docApi.getTable(TARGET_STUDENT_TABLE);
+    await studentTable.create({ fields: studentFields });
+
+    // Step 2 — create in Student_MGMT
+    const mgmtTable = grist.docApi.getTable(TARGET_MGMT_TABLE);
+    await mgmtTable.create({ fields: mgmtFields });
+
+    // Step 3 — mark the source row as done
+    await sourceTable.update({
+      id: currentRecord.id,
+      fields: { [DATA_INPUT_COLID]: true },
+    });
+
+    // Reflect locally so the button/label update immediately,
+    // without waiting for the next onRecord push.
+    currentRecord[DATA_INPUT_COLID] = true;
+    setStatus('Inserted into Student and Student_MGMT, and marked as done.', 'ok');
+    previewEl.textContent = describeRecord(currentRecord);
+  } catch (err) {
+    console.error(err);
+    setStatus('Error: ' + (err && err.message ? err.message : String(err)), 'error');
+    alert('Something went wrong and the record may be partially written. Details:\n\n' + (err && err.message ? err.message : err));
+  } finally {
+    busy = false;
+    refreshButtonState();
+  }
+}
+</script>
+</body>
+</html>
