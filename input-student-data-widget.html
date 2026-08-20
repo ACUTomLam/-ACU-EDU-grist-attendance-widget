@@ -71,8 +71,10 @@ const TARGET_STUDENT_TABLE = 'Student';
 const TARGET_MGMT_TABLE    = 'Student_MGMT';
 
 // Column on the Apply table that flags whether this row has
-// already been pushed into the database. Must be a Boolean
-// (Toggle) column.
+// already been pushed into the database. This is now a FORMULA
+// column (you compute it yourself, e.g. by checking whether a
+// matching Student/Student_MGMT row exists) — the widget only
+// ever reads it, never writes to it.
 const DATA_INPUT_COLID = 'Data_input';
 
 // Apply row colId -> Student table colId.
@@ -229,17 +231,14 @@ async function onButtonClick() {
       ['AddRecord', TARGET_MGMT_TABLE, null, mgmtFields],
     ]);
 
-    // Step 3 — mark the source row as done (this table IS the
-    // one the widget is linked to, so selectedTable works here)
-    await grist.selectedTable.update({
-      id: currentRecord.id,
-      fields: { [DATA_INPUT_COLID]: true },
-    });
-
-    // Reflect locally so the button/label update immediately,
-    // without waiting for the next onRecord push.
-    currentRecord[DATA_INPUT_COLID] = true;
-    setStatus('Inserted into Student and Student_MGMT, and marked as done.', 'ok');
+    // No Step 3 here: DATA_INPUT_COLID is now a formula column
+    // (it presumably checks whether a matching Student/
+    // Student_MGMT row exists), so it can't be — and doesn't
+    // need to be — written to directly. Grist will recalculate
+    // it automatically now that the linked rows exist, and the
+    // next onRecord push will reflect the new value and update
+    // the button/status text on its own.
+    setStatus('Inserted into Student and Student_MGMT.', 'ok');
     previewEl.textContent = describeRecord(currentRecord);
   } catch (err) {
     console.error(err);
