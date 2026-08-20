@@ -101,9 +101,38 @@ const MGMT_FIELD_MAP = {
   'English_Full_name':    'English_Full_name',
 };
 
+// Columns that are Reference or Reference List type (they store
+// row IDs pointing into another table, not plain text/numbers).
+// This only works correctly if the source Apply table's column
+// and the Student_MGMT column point to the SAME underlying
+// table — e.g. both "Subject" columns reference the same
+// Subjects list, both "Tutor" columns reference the same
+// Tutors list, etc. If they pointed to different tables, the
+// row IDs wouldn't mean the same thing and this would silently
+// link to the wrong row.
+const REFERENCE_COLUMNS = new Set(['Subject', 'Brand', 'Tutor']);
+
 /* ============================================================
    Implementation — shouldn't need to change below this line.
    ============================================================ */
+
+// Grist's plugin API hands back Reference columns as a plain
+// number (the target row ID) and Reference List columns as a
+// plain JS array of numbers — it decodes the internal encoding
+// for you on read. But grist.docApi.applyUserActions expects
+// the raw encoded form on write: a single Reference is fine as
+// a plain number, while a Reference List must be re-wrapped as
+// ['L', id1, id2, ...]. This converts a decoded value back into
+// whatever applyUserActions needs.
+function toWritableRefValue(value) {
+  if (Array.isArray(value)) {
+    // Already-encoded form (e.g. ['L', 3, 5]) — pass through.
+    if (value[0] === 'L') return value;
+    // Plain decoded array from onRecord — re-encode it.
+    return ['L', ...value];
+  }
+  return value; // single Reference (number) or empty (0/null)
+}
 
 let currentRecord = null;
 let busy = false;
@@ -167,7 +196,8 @@ async function onButtonClick() {
     const studentFields = {};
     for (const [srcCol, dstCol] of Object.entries(STUDENT_FIELD_MAP)) {
       if (Object.prototype.hasOwnProperty.call(currentRecord, srcCol)) {
-        studentFields[dstCol] = currentRecord[srcCol];
+        const raw = currentRecord[srcCol];
+        studentFields[dstCol] = REFERENCE_COLUMNS.has(srcCol) ? toWritableRefValue(raw) : raw;
       }
     }
 
@@ -175,7 +205,8 @@ async function onButtonClick() {
     const mgmtFields = {};
     for (const [srcCol, dstCol] of Object.entries(MGMT_FIELD_MAP)) {
       if (Object.prototype.hasOwnProperty.call(currentRecord, srcCol)) {
-        mgmtFields[dstCol] = currentRecord[srcCol];
+        const raw = currentRecord[srcCol];
+        mgmtFields[dstCol] = REFERENCE_COLUMNS.has(srcCol) ? toWritableRefValue(raw) : raw;
       }
     }
 
