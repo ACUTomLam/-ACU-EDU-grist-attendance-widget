@@ -162,12 +162,6 @@ async function onButtonClick() {
   setStatus('Working…');
 
   try {
-    // The table this widget lives in (whichever *_Apply table
-    // is currently on screen) — resolved dynamically, no
-    // hardcoded subject name, so the same widget file works
-    // for every current and future Apply table.
-    const sourceTable = grist.docApi.getTable();
-
     // Build the Student record, skipping any mapped column the
     // source table doesn't actually have.
     const studentFields = {};
@@ -185,16 +179,28 @@ async function onButtonClick() {
       }
     }
 
-    // Step 1 — create in Student
-    const studentTable = grist.docApi.getTable(TARGET_STUDENT_TABLE);
-    await studentTable.create({ fields: studentFields });
+    // The Grist plugin API has no `docApi.getTable()` method.
+    // - The table the widget is linked to (the current *_Apply
+    //   table) is reached via `grist.selectedTable`, which
+    //   exposes .create()/.update() directly.
+    // - Any other table (Student, Student_MGMT) must be written
+    //   to via `grist.docApi.applyUserActions`, using low-level
+    //   action arrays: ['AddRecord', tableId, rowId, fields].
+    //   Passing `null` as the rowId lets Grist auto-assign one.
 
-    // Step 2 — create in Student_MGMT
-    const mgmtTable = grist.docApi.getTable(TARGET_MGMT_TABLE);
-    await mgmtTable.create({ fields: mgmtFields });
+    // Steps 1 & 2 — create in Student and Student_MGMT together.
+    // Bundling both AddRecord actions into one applyUserActions
+    // call makes them a single atomic transaction: if either
+    // insert fails, Grist rolls back both, so you never end up
+    // with a row in Student but not Student_MGMT (or vice versa).
+    await grist.docApi.applyUserActions([
+      ['AddRecord', TARGET_STUDENT_TABLE, null, studentFields],
+      ['AddRecord', TARGET_MGMT_TABLE, null, mgmtFields],
+    ]);
 
-    // Step 3 — mark the source row as done
-    await sourceTable.update({
+    // Step 3 — mark the source row as done (this table IS the
+    // one the widget is linked to, so selectedTable works here)
+    await grist.selectedTable.update({
       id: currentRecord.id,
       fields: { [DATA_INPUT_COLID]: true },
     });
