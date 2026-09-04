@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Timetable 同步觸發器</title>
+<style>
+  :root {
+    --accent: #2563eb;
+    --accent-dark: #1d4ed8;
+    --ok: #16a34a;
+    --err: #dc2626;
+    --bg: #f8fafc;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  .wrap {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    gap: 12px;
+    text-align: center;
+  }
+  button#syncBtn {
+    appearance: none;
+    border: none;
+    background: var(--accent);
+    color: white;
+    font-size: 15px;
+    font-weight: 600;
+    padding: 12px 22px;
+    border-radius: 10px;
+    cursor: pointer;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+    transition: background 0.15s ease, transform 0.05s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  button#syncBtn:hover { background: var(--accent-dark); }
+  button#syncBtn:active { transform: scale(0.98); }
+  button#syncBtn:disabled {
+    background: #94a3b8;
+    cursor: not-allowed;
+  }
+  .spinner {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 2px solid rgba(255,255,255,0.4);
+    border-top-color: white;
+    animation: spin 0.7s linear infinite;
+    display: none;
+  }
+  .spinner.show { display: inline-block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  #status {
+    font-size: 13px;
+    min-height: 18px;
+    color: var(--muted);
+  }
+  #status.ok { color: var(--ok); font-weight: 600; }
+  #status.err { color: var(--err); font-weight: 600; }
+
+  .settings-toggle {
+    font-size: 12px;
+    color: var(--muted);
+    cursor: pointer;
+    text-decoration: underline;
+    background: none;
+    border: none;
+    padding: 0;
+  }
+
+  .settings-panel {
+    display: none;
+    width: 100%;
+    max-width: 360px;
+    background: white;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    text-align: left;
+    gap: 8px;
+    flex-direction: column;
+  }
+  .settings-panel.show { display: flex; }
+  .settings-panel label {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .settings-panel input {
+    width: 100%;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 13px;
+  }
+  .settings-panel .row {
+    display: flex;
+    gap: 8px;
+  }
+  .settings-panel button.save {
+    flex: 1;
+    background: var(--accent);
+    color: white;
+    border: none;
+    border-radius: 6px;
+    padding: 8px;
+    font-size: 13px;
+    cursor: pointer;
+    font-weight: 600;
+  }
+  .hint { font-size: 11px; color: var(--muted); }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <button id="syncBtn">
+      <span class="spinner" id="spinner"></span>
+      <span id="btnLabel">🔄 立即同步 Timetable</span>
+    </button>
+    <div id="status">尚未設定 Webhook 網址，請先點下方「設定」</div>
+    <button class="settings-toggle" id="settingsToggle">⚙ 設定 Webhook 網址</button>
+
+    <div class="settings-panel" id="settingsPanel">
+      <label for="webhookUrl">n8n Webhook URL</label>
+      <input id="webhookUrl" type="text" placeholder="https://your-n8n-domain/webhook/timetable-sync-trigger" />
+      <div class="hint">
+        在 n8n 打開「Grist Button Trigger」節點，複製它的 Production URL 貼在這裡。
+        測試階段可先貼 Test URL，但每次要按「Execute workflow」讓 n8n 進入監聽狀態才會生效。
+      </div>
+      <div class="row">
+        <button class="save" id="saveUrl">儲存</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+  const STORAGE_KEY = 'timetable_sync_webhook_url';
+
+  const syncBtn = document.getElementById('syncBtn');
+  const btnLabel = document.getElementById('btnLabel');
+  const spinner = document.getElementById('spinner');
+  const status = document.getElementById('status');
+  const settingsToggle = document.getElementById('settingsToggle');
+  const settingsPanel = document.getElementById('settingsPanel');
+  const webhookUrlInput = document.getElementById('webhookUrl');
+  const saveUrlBtn = document.getElementById('saveUrl');
+
+  function getWebhookUrl() {
+    return localStorage.getItem(STORAGE_KEY) || '';
+  }
+
+  function setStatus(text, kind) {
+    status.textContent = text;
+    status.className = kind || '';
+  }
+
+  function refreshReadyState() {
+    const url = getWebhookUrl();
+    if (url) {
+      webhookUrlInput.value = url;
+      setStatus('準備就緒，可以按按鈕觸發同步');
+      syncBtn.disabled = false;
+    } else {
+      setStatus('尚未設定 Webhook 網址，請先點下方「設定」');
+      syncBtn.disabled = true;
+    }
+  }
+
+  settingsToggle.addEventListener('click', () => {
+    settingsPanel.classList.toggle('show');
+  });
+
+  saveUrlBtn.addEventListener('click', () => {
+    const url = webhookUrlInput.value.trim();
+    if (!url) {
+      setStatus('請輸入有效的 Webhook 網址', 'err');
+      return;
+    }
+    localStorage.setItem(STORAGE_KEY, url);
+    settingsPanel.classList.remove('show');
+    refreshReadyState();
+  });
+
+  syncBtn.addEventListener('click', async () => {
+    const url = getWebhookUrl();
+    if (!url) {
+      setStatus('請先設定 Webhook 網址', 'err');
+      return;
+    }
+
+    syncBtn.disabled = true;
+    spinner.classList.add('show');
+    btnLabel.textContent = '同步請求傳送中…';
+    setStatus('正在呼叫 n8n…');
+
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        mode: 'cors',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'grist-button',
+          triggeredAt: new Date().toISOString(),
+        }),
+      });
+
+      if (res.ok) {
+        setStatus('✓ 已成功觸發同步，n8n 正在背景執行（幾分鐘後回 Grist 看 Synced 欄位）', 'ok');
+      } else {
+        setStatus(`✗ n8n 回應錯誤（HTTP ${res.status}），請檢查 workflow 是否已啟用`, 'err');
+      }
+    } catch (err) {
+      setStatus('✗ 呼叫失敗，可能是網址錯誤或 CORS 設定問題，請檢查 Webhook 節點的 Allowed Origins', 'err');
+    } finally {
+      syncBtn.disabled = false;
+      spinner.classList.remove('show');
+      btnLabel.textContent = '🔄 立即同步 Timetable';
+    }
+  });
+
+  refreshReadyState();
+</script>
+</body>
+</html>
